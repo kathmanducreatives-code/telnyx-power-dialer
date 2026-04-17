@@ -1,0 +1,2301 @@
+{
+  "name": "Power Dialer v2 - Google Sheets",
+  "description": null,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "pd2-manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dial-next-lead",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "pd2-webhook-next",
+      "name": "Dial Next Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -112,
+        384
+      ],
+      "webhookId": "dial-next-lead-v2"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{\n  json: {\n    TELNYX_API_KEY: 'YOUR_TELNYX_API_KEY',\n    TELNYX_CONNECTION_ID: 'YOUR_TELNYX_CONNECTION_ID',\n    FROM_NUMBER_POOL: ['+12146460598', '+12015026864'],\n    TRANSFER_TO_NUMBER: 'sip:YOUR_SIP_USERNAME@sip.telnyx.com',\n    MAX_ATTEMPTS_PER_LEAD: 3,\n    COOLDOWN_MINUTES: 30,\n    WEBHOOK_BASE_URL: 'https://your-n8n.domain',\n    WEBHOOK_PATH: 'telnyx-power-dialer',\n    AMD_MODE: 'premium',\n    TRANSFER_ON_NOT_SURE: false,\n    TELNYX_API_BASE_URL: 'https://api.telnyx.com/v2',\n    NEXT_CALL_WEBHOOK_URL: 'https://your-n8n.domain/webhook/dial-next-lead',\n    GOOGLE_SHEET_ID: 'YOUR_GOOGLE_SHEET_ID',\n    GOOGLE_SHEET_NAME: '1',\n  }\n}];"
+      },
+      "id": "pd2-config",
+      "name": "CONFIG",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nif (!store.dialer) store.dialer = {};\nif (!store.dialer.calledThisSession) store.dialer.calledThisSession = {};\n\nif (store.dialer.stop_requested === true) {\n  return [{ json: { no_leads: true, stopped: true } }];\n}\n\nconst sessionCalled = store.dialer.calledThisSession;\nconst now = Date.now();\nconst LOCK_MS = 5 * 60 * 1000;\nconst activeLead = store.dialer.activeLead;\nconst lockedPhone = (activeLead && (now - activeLead.at) < LOCK_MS) ? activeLead.phone : null;\n\nconst rows = $input.all().map(i => i.json);\n\n// Normalize: strip ALL whitespace from keys, lowercase, FIRST value wins for duplicates\n// (sheet has both \"Phone \" and \"Phone\" columns; first-wins keeps the one with data)\nfunction normalize(row) {\n  const out = {};\n  for (const [k, v] of Object.entries(row)) {\n    const clean = k.replace(/[\\u00a0\\s]+/g, '').toLowerCase();\n    if (!(clean in out)) out[clean] = v;\n  }\n  return out;\n}\n\nfunction col(norm, ...keys) {\n  for (const k of keys) {\n    const clean = k.replace(/[\\u00a0\\s]+/g, '').toLowerCase();\n    const v = norm[clean];\n    if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();\n  }\n  return '';\n}\n\nconst SKIP = new Set(['answered', 'do_not_call', 'completed']);\n\nfor (const row of rows) {\n  const norm = normalize(row);\n  const phone = col(norm, 'phone');\n  if (!phone) continue;\n  if (sessionCalled[phone]) continue;\n  if (lockedPhone && phone === lockedPhone) continue;\n  const status = col(norm, 'status').toLowerCase();\n  if (SKIP.has(status)) continue;\n\n  const name = col(norm, 'name', 'first_name') || '\u2014';\n  const attempts = parseInt(col(norm, 'attempt_count') || '0', 10);\n  const rowNum = col(norm, 'row_number') || row.__rowNumber || '';\n\n  sessionCalled[phone] = { calledAt: now };\n  store.dialer.activeLead = { phone, name, at: now };\n  return [{ json: { found: true, phone, name, row_number: rowNum,\n                    status, attempt_count: attempts, last_called: new Date().toISOString() } }];\n}\nreturn [{ json: { no_leads: true } }];"
+      },
+      "id": "pd2-find-lead",
+      "name": "Find Next Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-found",
+              "leftValue": "={{ $json.found }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "pd2-if-found",
+      "name": "Lead Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const store  = $getWorkflowStaticData('global');\nconst now    = new Date().toISOString();\nconst lead   = $('Find Next Lead').first().json;\nconst resp   = $input.first().json;\nconst data   = resp.data || resp;\nconst callId = data.call_control_id || data.id || '';\n\nstore.dialer = store.dialer || { callControlToLead: {}, logs: [] };\nstore.dialer.callControlToLead = store.dialer.callControlToLead || {};\nstore.dialer.logs = store.dialer.logs || [];\n\nif (callId) {\n  store.dialer.callControlToLead[callId] = {\n    phone:     lead.phone,\n    name:      lead.name,\n    company:   lead.company || '',\n    sheetKeys: lead._keys || {},   // save exact header names for later\n  };\n}\nstore.dialer.logs.push({ at: now, level: 'info',\n  message: `Dialing ${lead.name} (${lead.phone}) id=${callId}` });\n\nreturn [{ json: { success: true, call_control_id: callId,\n  lead_name: lead.name, lead_phone: lead.phone } }];"
+      },
+      "id": "pd2-save-attempt",
+      "name": "Save Attempt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nconst now   = new Date().toISOString();\nconst data  = $input.first().json;\nstore.dialer = store.dialer || {};\nstore.dialer.logs = store.dialer.logs || [];\n\nconst msg = data.stopped\n  ? 'Dialer stopped by user request.'\n  : 'All leads processed. No more pending leads.';\n\nstore.dialer.logs.push({ at: now, level: 'info', message: msg });\nstore.dialer.session_ended_at = now;\nstore.dialer.stop_requested   = false; // auto-clear on natural end\n\nreturn [{ json: { message: msg, at: now } }];"
+      },
+      "id": "pd2-all-done",
+      "name": "All Leads Done",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        432
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "telynx-leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        448,
+        752
+      ],
+      "id": "93d8ed8e-f5a6-4e9d-8bc2-b36552285f31",
+      "name": "Get row(s) in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "p7fPgGYW854ykV55",
+          "name": "Google Sheets account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $input.first().json;\nconst keys = lead._keys || {};\n\n// Build update object with exact sheet column names\nconst update = {};\nupdate[keys.phone         || 'Phone']         = lead.phone;\nupdate[keys.status        || 'status']        = 'calling';\nupdate[keys.last_called   || 'last_called']   = new Date().toISOString();\nupdate[keys.attempt_count || 'attempt_count'] = String(lead.attempt_count + 1);\n\nreturn [{ json: { ...update, _lead: lead } }];"
+      },
+      "id": "pd2-prep-calling",
+      "name": "Prepare Calling Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "telynx-leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "={{ $json.status }}",
+            "row_number": "={{ $json._lead.row_number }}",
+            "last_called": "={{ $json.last_called }}",
+            "attempt_count": "={{ $json.attempt_count + 1 }}"
+          },
+          "matchingColumns": [
+            "row_number"
+          ],
+          "schema": [
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Phone ",
+              "displayName": "Phone ",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "last_called",
+              "displayName": "last_called",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "attempt_count",
+              "displayName": "attempt_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Linked Url",
+              "displayName": "Linked Url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Location",
+              "displayName": "Location",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Website",
+              "displayName": "Company Website",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Facebook",
+              "displayName": "Company Facebook",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Email",
+              "displayName": "Company Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Phone",
+              "displayName": "Company Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry",
+              "displayName": "Industry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Team Size",
+              "displayName": "Team Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Revenue Range",
+              "displayName": "Revenue Range",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work Email Status #1",
+              "displayName": "Work Email Status #1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Direct Email #1",
+              "displayName": "Direct Email #1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Direct Email Status#1",
+              "displayName": "Direct Email Status#1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1408,
+        144
+      ],
+      "id": "f5f135a2-6aea-4ebc-b576-18f6638fb6b6",
+      "name": "Update row in sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "p7fPgGYW854ykV55",
+          "name": "Google Sheets account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telnyx.com/v2/calls",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_TELNYX_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      },
+      "id": "pd2-telnyx-dial",
+      "name": "Call",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2048,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg  = $('CONFIG').first().json;\nconst lead = $('Find Next Lead').first().json;\n\n// Rotate through FROM number pool\nconst store = $getWorkflowStaticData('global');\nstore.dialer = store.dialer || {};\nconst pool = cfg.FROM_NUMBER_POOL || [cfg.FROM_NUMBER_POOL];\nconst poolIdx = (store.dialer.from_pool_index || 0) % pool.length;\nstore.dialer.from_pool_index = poolIdx + 1;\nconst fromNumber = pool[poolIdx];\n\n// client_state must be base64-encoded JSON (Telnyx requirement)\nconst clientStateObj = {\n  lead_name:  lead.name,\n  lead_phone: lead.phone,\n  source:     'power_dialer_v2',\n  workflow:   'v2',\n};\nconst clientState = Buffer.from(JSON.stringify(clientStateObj)).toString('base64');\n\nconst body = {\n  to:           lead.phone,\n  from:         fromNumber,\n  connection_id: cfg.TELNYX_CONNECTION_ID,\n  webhook_url:  cfg.WEBHOOK_BASE_URL + '/webhook/' + cfg.WEBHOOK_PATH,\n  answering_machine_detection: cfg.AMD_MODE,\n  answering_machine_detection_config: {\n    after_greeting_silence_millis:  800,\n    between_words_silence_millis:   50,\n    greeting_duration_millis:       3500,\n    initial_silence_millis:         4500,\n    maximum_number_of_words:        5,\n    maximum_silence_millis:         3000,\n    silence_threshold:              256,\n    total_analysis_time_millis:     20000,\n    detect_words:                   true,\n  },\n  client_state: clientState,\n};\n\nreturn [{ json: { body, lead_name: lead.name, lead_phone: lead.phone } }];"
+      },
+      "id": "pd2-build-payload",
+      "name": "Build Telnyx Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dialer-stop",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "pd2-stop-webhook",
+      "name": "Dialer Stop Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -144,
+        576
+      ],
+      "webhookId": "e9d2d232-a94c-40e7-bd62-7e52fc12254b"
+    },
+    {
+      "parameters": {
+        "jsCode": "const store = $getWorkflowStaticData('global');\nstore.dialer = store.dialer || {};\nconst body = $input.first().json.body || {};\nconst action = body.action || 'stop';\n\nif (action === 'resume') {\n  store.dialer.stop_requested = false;\n  return [{ json: { ok: true, status: 'resumed' } }];\n} else if (action === 'fresh') {\n  // Full reset: clear stop flag AND session blacklist\n  store.dialer.stop_requested = false;\n  store.dialer.calledThisSession = {};\n  store.dialer.activeLead = null;\n  return [{ json: { ok: true, status: 'fresh' } }];\n} else {\n  store.dialer.stop_requested = true;\n  return [{ json: { ok: true, status: 'stopped' } }];\n}"
+      },
+      "id": "pd2-stop-handler",
+      "name": "Handle Stop",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        80,
+        576
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "pd2-stop-respond",
+      "name": "Respond Stop",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        480,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "await new Promise(resolve => setTimeout(resolve, 15000));\nreturn $input.all();"
+      },
+      "id": "pd2-intercall-delay",
+      "name": "Inter-Call Delay",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1872,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":true,\"message\":\"Dialer started\"}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "dial-respond-ok",
+      "name": "Respond Start OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        192,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "path": "dialer-leads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Dial Leads Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        208,
+        816
+      ],
+      "id": "a6144e3f-46bc-4585-838e-bb5bcc28fcf0",
+      "webhookId": "dialer-leads-v1"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "telynx-leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        432,
+        704
+      ],
+      "id": "93d8ed8e-f5a6-4e9d-8bc2-b36552285f31",
+      "name": "Get All Leads Sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "p7fPgGYW854ykV55",
+          "name": "Google Sheets account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ leads: $input.all().map(i => i.json), total: $input.all().length, updatedAt: new Date().toISOString() }) }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "name": "Respond Leads",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        736,
+        800
+      ],
+      "id": "58c490c4-62a7-4a9e-acfc-0a1a772f547c"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dialer-append-leads",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Append Leads Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "dialer-append-leads-v1",
+      "position": [
+        208,
+        1104
+      ],
+      "id": "97c978d2-b3da-46f2-abec-b1c1e04d39e0"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst leads = body.leads || [];\nif (!leads.length) return [{ json: { ok: false, message: 'no leads provided' } }];\nreturn leads.map(lead => ({ json: lead }));"
+      },
+      "name": "Expand Leads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        1104
+      ],
+      "id": "a79f5595-3403-479f-accb-bcaf27d9cc53"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "list",
+          "cachedResultName": "telynx-leads",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Name",
+              "displayName": "Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Phone ",
+              "displayName": "Phone ",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "last_called",
+              "displayName": "last_called",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "attempt_count",
+              "displayName": "attempt_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Linked Url",
+              "displayName": "Linked Url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Job Title",
+              "displayName": "Job Title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Location",
+              "displayName": "Location",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Website",
+              "displayName": "Company Website",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Facebook",
+              "displayName": "Company Facebook",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Email",
+              "displayName": "Company Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company Phone",
+              "displayName": "Company Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Industry",
+              "displayName": "Industry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Team Size",
+              "displayName": "Team Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Revenue Range",
+              "displayName": "Revenue Range",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Work Email Status #1",
+              "displayName": "Work Email Status #1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Direct Email #1",
+              "displayName": "Direct Email #1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Direct Email Status#1",
+              "displayName": "Direct Email Status#1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "name": "Append Leads Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        640,
+        1104
+      ],
+      "id": "d825dd4e-1d96-4e1e-b7b2-88a59a55af88",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "p7fPgGYW854ykV55",
+          "name": "Google Sheets account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, appended: $input.all().length, items: $input.all().map(i => i.json) } }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "name": "Respond Append",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        864,
+        1104
+      ],
+      "id": "ee03247c-201c-4154-a8a0-cfab69c286c9"
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "CONFIG",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dial Next Lead Webhook": {
+      "main": [
+        [
+          {
+            "node": "CONFIG",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Respond Start OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CONFIG": {
+      "main": [
+        [
+          {
+            "node": "Get row(s) in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Next Lead": {
+      "main": [
+        [
+          {
+            "node": "Lead Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lead Found?": {
+      "main": [
+        [
+          {
+            "node": "Prepare Calling Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Leads Done",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get row(s) in sheet": {
+      "main": [
+        [
+          {
+            "node": "Find Next Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Calling Data": {
+      "main": [
+        [
+          {
+            "node": "Update row in sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update row in sheet": {
+      "main": [
+        [
+          {
+            "node": "Build Telnyx Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call": {
+      "main": [
+        [
+          {
+            "node": "Save Attempt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Telnyx Payload": {
+      "main": [
+        [
+          {
+            "node": "Inter-Call Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dialer Stop Webhook": {
+      "main": [
+        [
+          {
+            "node": "Handle Stop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Stop": {
+      "main": [
+        [
+          {
+            "node": "Respond Stop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Inter-Call Delay": {
+      "main": [
+        [
+          {
+            "node": "Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dial Leads Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get All Leads Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get All Leads Sheet": {
+      "main": [
+        [
+          {
+            "node": "Respond Leads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Leads Webhook": {
+      "main": [
+        [
+          {
+            "node": "Expand Leads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand Leads": {
+      "main": [
+        [
+          {
+            "node": "Append Leads Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append Leads Sheet": {
+      "main": [
+        [
+          {
+            "node": "Respond Append",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "pinData": {},
+  "versionId": "7cc33783-eb6a-4270-b284-6997c0b4bd1d",
+  "activeVersionId": "7cc33783-eb6a-4270-b284-6997c0b4bd1d",
+  "versionCounter": 716,
+  "triggerCount": 4,
+  "shared": [
+    {
+      "updatedAt": "2026-03-31T23:34:33.097Z",
+      "createdAt": "2026-03-31T23:34:33.097Z",
+      "role": "workflow:owner",
+      "workflowId": "cQUB6IEPm7mLBNoK",
+      "projectId": "h3uTXEo02T2sbZBT",
+      "project": {
+        "updatedAt": "2025-12-23T02:54:28.975Z",
+        "createdAt": "2025-12-12T15:49:15.103Z",
+        "id": "h3uTXEo02T2sbZBT",
+        "name": "Prasidha Sarawagi <prasidhpro@gmail.com>",
+        "type": "personal",
+        "icon": null,
+        "description": null,
+        "creatorId": "641c82a4-6b84-41f5-a85c-f6ff05a626c1"
+      }
+    }
+  ],
+  "tags": [],
+  "activeVersion": {
+    "updatedAt": "2026-04-15T13:54:54.000Z",
+    "createdAt": "2026-04-08T19:09:48.470Z",
+    "versionId": "7cc33783-eb6a-4270-b284-6997c0b4bd1d",
+    "workflowId": "cQUB6IEPm7mLBNoK",
+    "nodes": [
+      {
+        "parameters": {},
+        "id": "pd2-manual-trigger",
+        "name": "Manual Trigger",
+        "type": "n8n-nodes-base.manualTrigger",
+        "typeVersion": 1,
+        "position": [
+          -80,
+          208
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "dial-next-lead",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "pd2-webhook-next",
+        "name": "Dial Next Lead Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          -112,
+          384
+        ],
+        "webhookId": "dial-next-lead-v2"
+      },
+      {
+        "parameters": {
+          "jsCode": "return [{\n  json: {\n    TELNYX_API_KEY: 'YOUR_TELNYX_API_KEY',\n    TELNYX_CONNECTION_ID: 'YOUR_TELNYX_CONNECTION_ID',\n    FROM_NUMBER_POOL: ['+12146460598', '+12015026864'],\n    TRANSFER_TO_NUMBER: 'sip:YOUR_SIP_USERNAME@sip.telnyx.com',\n    MAX_ATTEMPTS_PER_LEAD: 3,\n    COOLDOWN_MINUTES: 30,\n    WEBHOOK_BASE_URL: 'https://your-n8n.domain',\n    WEBHOOK_PATH: 'telnyx-power-dialer',\n    AMD_MODE: 'premium',\n    TRANSFER_ON_NOT_SURE: false,\n    TELNYX_API_BASE_URL: 'https://api.telnyx.com/v2',\n    NEXT_CALL_WEBHOOK_URL: 'https://your-n8n.domain/webhook/dial-next-lead',\n    GOOGLE_SHEET_ID: 'YOUR_GOOGLE_SHEET_ID',\n    GOOGLE_SHEET_NAME: '1',\n  }\n}];"
+        },
+        "id": "pd2-config",
+        "name": "CONFIG",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          240,
+          144
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const store = $getWorkflowStaticData('global');\nif (!store.dialer) store.dialer = {};\nif (!store.dialer.calledThisSession) store.dialer.calledThisSession = {};\n\nif (store.dialer.stop_requested === true) {\n  return [{ json: { no_leads: true, stopped: true } }];\n}\n\nconst sessionCalled = store.dialer.calledThisSession;\nconst now = Date.now();\nconst LOCK_MS = 5 * 60 * 1000;\nconst activeLead = store.dialer.activeLead;\nconst lockedPhone = (activeLead && (now - activeLead.at) < LOCK_MS) ? activeLead.phone : null;\n\nconst rows = $input.all().map(i => i.json);\n\n// Normalize: strip ALL whitespace from keys, lowercase, FIRST value wins for duplicates\n// (sheet has both \"Phone \" and \"Phone\" columns; first-wins keeps the one with data)\nfunction normalize(row) {\n  const out = {};\n  for (const [k, v] of Object.entries(row)) {\n    const clean = k.replace(/[\\u00a0\\s]+/g, '').toLowerCase();\n    if (!(clean in out)) out[clean] = v;\n  }\n  return out;\n}\n\nfunction col(norm, ...keys) {\n  for (const k of keys) {\n    const clean = k.replace(/[\\u00a0\\s]+/g, '').toLowerCase();\n    const v = norm[clean];\n    if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();\n  }\n  return '';\n}\n\nconst SKIP = new Set(['answered', 'do_not_call', 'completed']);\n\nfor (const row of rows) {\n  const norm = normalize(row);\n  const phone = col(norm, 'phone');\n  if (!phone) continue;\n  if (sessionCalled[phone]) continue;\n  if (lockedPhone && phone === lockedPhone) continue;\n  const status = col(norm, 'status').toLowerCase();\n  if (SKIP.has(status)) continue;\n\n  const name = col(norm, 'name', 'first_name') || '\u2014';\n  const attempts = parseInt(col(norm, 'attempt_count') || '0', 10);\n  const rowNum = col(norm, 'row_number') || row.__rowNumber || '';\n\n  sessionCalled[phone] = { calledAt: now };\n  store.dialer.activeLead = { phone, name, at: now };\n  return [{ json: { found: true, phone, name, row_number: rowNum,\n                    status, attempt_count: attempts, last_called: new Date().toISOString() } }];\n}\nreturn [{ json: { no_leads: true } }];"
+        },
+        "id": "pd2-find-lead",
+        "name": "Find Next Lead",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          720,
+          288
+        ]
+      },
+      {
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "leftValue": "",
+              "typeValidation": "strict",
+              "version": 1
+            },
+            "conditions": [
+              {
+                "id": "cond-found",
+                "leftValue": "={{ $json.found }}",
+                "operator": {
+                  "type": "boolean",
+                  "operation": "true",
+                  "singleValue": true
+                }
+              }
+            ],
+            "combinator": "and"
+          },
+          "options": {}
+        },
+        "id": "pd2-if-found",
+        "name": "Lead Found?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2,
+        "position": [
+          960,
+          288
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const store  = $getWorkflowStaticData('global');\nconst now    = new Date().toISOString();\nconst lead   = $('Find Next Lead').first().json;\nconst resp   = $input.first().json;\nconst data   = resp.data || resp;\nconst callId = data.call_control_id || data.id || '';\n\nstore.dialer = store.dialer || { callControlToLead: {}, logs: [] };\nstore.dialer.callControlToLead = store.dialer.callControlToLead || {};\nstore.dialer.logs = store.dialer.logs || [];\n\nif (callId) {\n  store.dialer.callControlToLead[callId] = {\n    phone:     lead.phone,\n    name:      lead.name,\n    company:   lead.company || '',\n    sheetKeys: lead._keys || {},   // save exact header names for later\n  };\n}\nstore.dialer.logs.push({ at: now, level: 'info',\n  message: `Dialing ${lead.name} (${lead.phone}) id=${callId}` });\n\nreturn [{ json: { success: true, call_control_id: callId,\n  lead_name: lead.name, lead_phone: lead.phone } }];"
+        },
+        "id": "pd2-save-attempt",
+        "name": "Save Attempt",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          2160,
+          144
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const store = $getWorkflowStaticData('global');\nconst now   = new Date().toISOString();\nconst data  = $input.first().json;\nstore.dialer = store.dialer || {};\nstore.dialer.logs = store.dialer.logs || [];\n\nconst msg = data.stopped\n  ? 'Dialer stopped by user request.'\n  : 'All leads processed. No more pending leads.';\n\nstore.dialer.logs.push({ at: now, level: 'info', message: msg });\nstore.dialer.session_ended_at = now;\nstore.dialer.stop_requested   = false; // auto-clear on natural end\n\nreturn [{ json: { message: msg, at: now } }];"
+        },
+        "id": "pd2-all-done",
+        "name": "All Leads Done",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1200,
+          432
+        ]
+      },
+      {
+        "parameters": {
+          "documentId": {
+            "__rl": true,
+            "value": "YOUR_GOOGLE_SHEET_ID",
+            "mode": "list",
+            "cachedResultName": "telynx-leads",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "gid=0",
+            "mode": "list",
+            "cachedResultName": "1",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+          },
+          "options": {}
+        },
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.7,
+        "position": [
+          448,
+          752
+        ],
+        "id": "93d8ed8e-f5a6-4e9d-8bc2-b36552285f31",
+        "name": "Get row(s) in sheet",
+        "credentials": {
+          "googleSheetsOAuth2Api": {
+            "id": "p7fPgGYW854ykV55",
+            "name": "Google Sheets account 3"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "jsCode": "const lead = $input.first().json;\nconst keys = lead._keys || {};\n\n// Build update object with exact sheet column names\nconst update = {};\nupdate[keys.phone         || 'Phone']         = lead.phone;\nupdate[keys.status        || 'status']        = 'calling';\nupdate[keys.last_called   || 'last_called']   = new Date().toISOString();\nupdate[keys.attempt_count || 'attempt_count'] = String(lead.attempt_count + 1);\n\nreturn [{ json: { ...update, _lead: lead } }];"
+        },
+        "id": "pd2-prep-calling",
+        "name": "Prepare Calling Data",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1200,
+          144
+        ]
+      },
+      {
+        "parameters": {
+          "operation": "update",
+          "documentId": {
+            "__rl": true,
+            "value": "YOUR_GOOGLE_SHEET_ID",
+            "mode": "list",
+            "cachedResultName": "telynx-leads",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "gid=0",
+            "mode": "list",
+            "cachedResultName": "1",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+          },
+          "columns": {
+            "mappingMode": "defineBelow",
+            "value": {
+              "status": "={{ $json.status }}",
+              "row_number": "={{ $json._lead.row_number }}",
+              "last_called": "={{ $json.last_called }}",
+              "attempt_count": "={{ $json.attempt_count + 1 }}"
+            },
+            "matchingColumns": [
+              "row_number"
+            ],
+            "schema": [
+              {
+                "id": "Name",
+                "displayName": "Name",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Phone ",
+                "displayName": "Phone ",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "status",
+                "displayName": "status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "last_called",
+                "displayName": "last_called",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "attempt_count",
+                "displayName": "attempt_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "notes",
+                "displayName": "notes",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Linked Url",
+                "displayName": "Linked Url",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Job Title",
+                "displayName": "Job Title",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Location",
+                "displayName": "Location",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company",
+                "displayName": "Company",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Website",
+                "displayName": "Company Website",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Facebook",
+                "displayName": "Company Facebook",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Email",
+                "displayName": "Company Email",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Phone",
+                "displayName": "Company Phone",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Industry",
+                "displayName": "Industry",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Team Size",
+                "displayName": "Team Size",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Revenue Range",
+                "displayName": "Revenue Range",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Work Email Status #1",
+                "displayName": "Work Email Status #1",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Direct Email #1",
+                "displayName": "Direct Email #1",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Direct Email Status#1",
+                "displayName": "Direct Email Status#1",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "row_number",
+                "displayName": "row_number",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "number",
+                "canBeUsedToMatch": true,
+                "readOnly": true,
+                "removed": false
+              }
+            ],
+            "attemptToConvertTypes": false,
+            "convertFieldsToString": false
+          },
+          "options": {}
+        },
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.7,
+        "position": [
+          1408,
+          144
+        ],
+        "id": "f5f135a2-6aea-4ebc-b576-18f6638fb6b6",
+        "name": "Update row in sheet",
+        "credentials": {
+          "googleSheetsOAuth2Api": {
+            "id": "p7fPgGYW854ykV55",
+            "name": "Google Sheets account 3"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "method": "POST",
+          "url": "https://api.telnyx.com/v2/calls",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {
+                "name": "Authorization",
+                "value": "Bearer YOUR_TELNYX_API_KEY"
+              },
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              }
+            ]
+          },
+          "sendBody": true,
+          "contentType": "raw",
+          "rawContentType": "application/json",
+          "body": "={{ JSON.stringify($json.body) }}",
+          "options": {}
+        },
+        "id": "pd2-telnyx-dial",
+        "name": "Call",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          2048,
+          144
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "const cfg  = $('CONFIG').first().json;\nconst lead = $('Find Next Lead').first().json;\n\n// Rotate through FROM number pool\nconst store = $getWorkflowStaticData('global');\nstore.dialer = store.dialer || {};\nconst pool = cfg.FROM_NUMBER_POOL || [cfg.FROM_NUMBER_POOL];\nconst poolIdx = (store.dialer.from_pool_index || 0) % pool.length;\nstore.dialer.from_pool_index = poolIdx + 1;\nconst fromNumber = pool[poolIdx];\n\n// client_state must be base64-encoded JSON (Telnyx requirement)\nconst clientStateObj = {\n  lead_name:  lead.name,\n  lead_phone: lead.phone,\n  source:     'power_dialer_v2',\n  workflow:   'v2',\n};\nconst clientState = Buffer.from(JSON.stringify(clientStateObj)).toString('base64');\n\nconst body = {\n  to:           lead.phone,\n  from:         fromNumber,\n  connection_id: cfg.TELNYX_CONNECTION_ID,\n  webhook_url:  cfg.WEBHOOK_BASE_URL + '/webhook/' + cfg.WEBHOOK_PATH,\n  answering_machine_detection: cfg.AMD_MODE,\n  answering_machine_detection_config: {\n    after_greeting_silence_millis:  800,\n    between_words_silence_millis:   50,\n    greeting_duration_millis:       3500,\n    initial_silence_millis:         4500,\n    maximum_number_of_words:        5,\n    maximum_silence_millis:         3000,\n    silence_threshold:              256,\n    total_analysis_time_millis:     20000,\n    detect_words:                   true,\n  },\n  client_state: clientState,\n};\n\nreturn [{ json: { body, lead_name: lead.name, lead_phone: lead.phone } }];"
+        },
+        "id": "pd2-build-payload",
+        "name": "Build Telnyx Payload",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1680,
+          144
+        ]
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "dialer-stop",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "id": "pd2-stop-webhook",
+        "name": "Dialer Stop Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          -144,
+          576
+        ],
+        "webhookId": "e9d2d232-a94c-40e7-bd62-7e52fc12254b"
+      },
+      {
+        "parameters": {
+          "jsCode": "const store = $getWorkflowStaticData('global');\nstore.dialer = store.dialer || {};\nconst body = $input.first().json.body || {};\nconst action = body.action || 'stop';\n\nif (action === 'resume') {\n  store.dialer.stop_requested = false;\n  return [{ json: { ok: true, status: 'resumed' } }];\n} else if (action === 'fresh') {\n  // Full reset: clear stop flag AND session blacklist\n  store.dialer.stop_requested = false;\n  store.dialer.calledThisSession = {};\n  store.dialer.activeLead = null;\n  return [{ json: { ok: true, status: 'fresh' } }];\n} else {\n  store.dialer.stop_requested = true;\n  return [{ json: { ok: true, status: 'stopped' } }];\n}"
+        },
+        "id": "pd2-stop-handler",
+        "name": "Handle Stop",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          80,
+          576
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify($json) }}",
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "Access-Control-Allow-Origin",
+                  "value": "*"
+                }
+              ]
+            }
+          }
+        },
+        "id": "pd2-stop-respond",
+        "name": "Respond Stop",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1,
+        "position": [
+          480,
+          560
+        ]
+      },
+      {
+        "parameters": {
+          "jsCode": "await new Promise(resolve => setTimeout(resolve, 15000));\nreturn $input.all();"
+        },
+        "id": "pd2-intercall-delay",
+        "name": "Inter-Call Delay",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          1872,
+          144
+        ]
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={\"ok\":true,\"message\":\"Dialer started\"}",
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "Access-Control-Allow-Origin",
+                  "value": "*"
+                }
+              ]
+            }
+          }
+        },
+        "id": "dial-respond-ok",
+        "name": "Respond Start OK",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          192,
+          400
+        ]
+      },
+      {
+        "parameters": {
+          "path": "dialer-leads",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "name": "Dial Leads Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          208,
+          816
+        ],
+        "id": "a6144e3f-46bc-4585-838e-bb5bcc28fcf0",
+        "webhookId": "dialer-leads-v1"
+      },
+      {
+        "parameters": {
+          "documentId": {
+            "__rl": true,
+            "value": "YOUR_GOOGLE_SHEET_ID",
+            "mode": "list",
+            "cachedResultName": "telynx-leads",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "gid=0",
+            "mode": "list",
+            "cachedResultName": "1",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+          },
+          "options": {}
+        },
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.7,
+        "position": [
+          432,
+          704
+        ],
+        "id": "93d8ed8e-f5a6-4e9d-8bc2-b36552285f31",
+        "name": "Get All Leads Sheet",
+        "credentials": {
+          "googleSheetsOAuth2Api": {
+            "id": "p7fPgGYW854ykV55",
+            "name": "Google Sheets account 3"
+          }
+        },
+        "onError": "continueRegularOutput"
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ JSON.stringify({ leads: $input.all().map(i => i.json), total: $input.all().length, updatedAt: new Date().toISOString() }) }}",
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "Access-Control-Allow-Origin",
+                  "value": "*"
+                }
+              ]
+            }
+          }
+        },
+        "name": "Respond Leads",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          736,
+          800
+        ],
+        "id": "58c490c4-62a7-4a9e-acfc-0a1a772f547c"
+      },
+      {
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "dialer-append-leads",
+          "responseMode": "responseNode",
+          "options": {}
+        },
+        "name": "Append Leads Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "webhookId": "dialer-append-leads-v1",
+        "position": [
+          208,
+          1104
+        ],
+        "id": "97c978d2-b3da-46f2-abec-b1c1e04d39e0"
+      },
+      {
+        "parameters": {
+          "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst leads = body.leads || [];\nif (!leads.length) return [{ json: { ok: false, message: 'no leads provided' } }];\nreturn leads.map(lead => ({ json: lead }));"
+        },
+        "name": "Expand Leads",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          432,
+          1104
+        ],
+        "id": "a79f5595-3403-479f-accb-bcaf27d9cc53"
+      },
+      {
+        "parameters": {
+          "operation": "append",
+          "documentId": {
+            "__rl": true,
+            "value": "YOUR_GOOGLE_SHEET_ID",
+            "mode": "list",
+            "cachedResultName": "telynx-leads",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit?usp=drivesdk"
+          },
+          "sheetName": {
+            "__rl": true,
+            "value": "gid=0",
+            "mode": "list",
+            "cachedResultName": "1",
+            "cachedResultUrl": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_SHEET_ID/edit#gid=0"
+          },
+          "columns": {
+            "mappingMode": "autoMapInputData",
+            "value": {},
+            "matchingColumns": [],
+            "schema": [
+              {
+                "id": "Name",
+                "displayName": "Name",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Phone ",
+                "displayName": "Phone ",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "status",
+                "displayName": "status",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "last_called",
+                "displayName": "last_called",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "attempt_count",
+                "displayName": "attempt_count",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "notes",
+                "displayName": "notes",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Linked Url",
+                "displayName": "Linked Url",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Job Title",
+                "displayName": "Job Title",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Location",
+                "displayName": "Location",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company",
+                "displayName": "Company",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Website",
+                "displayName": "Company Website",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Facebook",
+                "displayName": "Company Facebook",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Email",
+                "displayName": "Company Email",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Company Phone",
+                "displayName": "Company Phone",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Industry",
+                "displayName": "Industry",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Team Size",
+                "displayName": "Team Size",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Revenue Range",
+                "displayName": "Revenue Range",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Work Email Status #1",
+                "displayName": "Work Email Status #1",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Direct Email #1",
+                "displayName": "Direct Email #1",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "Direct Email Status#1",
+                "displayName": "Direct Email Status#1",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "string",
+                "canBeUsedToMatch": true
+              },
+              {
+                "id": "row_number",
+                "displayName": "row_number",
+                "required": false,
+                "defaultMatch": false,
+                "display": true,
+                "type": "number",
+                "canBeUsedToMatch": true,
+                "readOnly": true,
+                "removed": false
+              }
+            ],
+            "attemptToConvertTypes": false,
+            "convertFieldsToString": true
+          },
+          "options": {}
+        },
+        "name": "Append Leads Sheet",
+        "type": "n8n-nodes-base.googleSheets",
+        "typeVersion": 4.7,
+        "position": [
+          640,
+          1104
+        ],
+        "id": "d825dd4e-1d96-4e1e-b7b2-88a59a55af88",
+        "credentials": {
+          "googleSheetsOAuth2Api": {
+            "id": "p7fPgGYW854ykV55",
+            "name": "Google Sheets account 3"
+          }
+        }
+      },
+      {
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { ok: true, appended: $input.all().length, items: $input.all().map(i => i.json) } }}",
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                {
+                  "name": "Access-Control-Allow-Origin",
+                  "value": "*"
+                }
+              ]
+            }
+          }
+        },
+        "name": "Respond Append",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "typeVersion": 1.1,
+        "position": [
+          864,
+          1104
+        ],
+        "id": "ee03247c-201c-4154-a8a0-cfab69c286c9"
+      }
+    ],
+    "connections": {
+      "Manual Trigger": {
+        "main": [
+          [
+            {
+              "node": "CONFIG",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Dial Next Lead Webhook": {
+        "main": [
+          [
+            {
+              "node": "CONFIG",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Respond Start OK",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CONFIG": {
+        "main": [
+          [
+            {
+              "node": "Get row(s) in sheet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Find Next Lead": {
+        "main": [
+          [
+            {
+              "node": "Lead Found?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Lead Found?": {
+        "main": [
+          [
+            {
+              "node": "Prepare Calling Data",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "All Leads Done",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Get row(s) in sheet": {
+        "main": [
+          [
+            {
+              "node": "Find Next Lead",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Prepare Calling Data": {
+        "main": [
+          [
+            {
+              "node": "Update row in sheet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Update row in sheet": {
+        "main": [
+          [
+            {
+              "node": "Build Telnyx Payload",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Call": {
+        "main": [
+          [
+            {
+              "node": "Save Attempt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build Telnyx Payload": {
+        "main": [
+          [
+            {
+              "node": "Inter-Call Delay",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Dialer Stop Webhook": {
+        "main": [
+          [
+            {
+              "node": "Handle Stop",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Handle Stop": {
+        "main": [
+          [
+            {
+              "node": "Respond Stop",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Inter-Call Delay": {
+        "main": [
+          [
+            {
+              "node": "Call",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Dial Leads Webhook": {
+        "main": [
+          [
+            {
+              "node": "Get All Leads Sheet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Get All Leads Sheet": {
+        "main": [
+          [
+            {
+              "node": "Respond Leads",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Append Leads Webhook": {
+        "main": [
+          [
+            {
+              "node": "Expand Leads",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Expand Leads": {
+        "main": [
+          [
+            {
+              "node": "Append Leads Sheet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Append Leads Sheet": {
+        "main": [
+          [
+            {
+              "node": "Respond Append",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "authors": "Prasidha Sarawagi",
+    "name": "Version 7cc33783",
+    "description": "",
+    "autosaved": true,
+    "workflowPublishHistory": [
+      {
+        "createdAt": "2026-04-08T19:09:52.355Z",
+        "id": 918,
+        "workflowId": "cQUB6IEPm7mLBNoK",
+        "versionId": "7cc33783-eb6a-4270-b284-6997c0b4bd1d",
+        "event": "activated",
+        "userId": "641c82a4-6b84-41f5-a85c-f6ff05a626c1"
+      },
+      {
+        "createdAt": "2026-04-15T13:54:54.777Z",
+        "id": 924,
+        "workflowId": "cQUB6IEPm7mLBNoK",
+        "versionId": "7cc33783-eb6a-4270-b284-6997c0b4bd1d",
+        "event": "activated",
+        "userId": "641c82a4-6b84-41f5-a85c-f6ff05a626c1"
+      },
+      {
+        "createdAt": "2026-04-14T07:44:07.031Z",
+        "id": 921,
+        "workflowId": "cQUB6IEPm7mLBNoK",
+        "versionId": "7cc33783-eb6a-4270-b284-6997c0b4bd1d",
+        "event": "deactivated",
+        "userId": "641c82a4-6b84-41f5-a85c-f6ff05a626c1"
+      }
+    ]
+  }
+}
